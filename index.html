@@ -3,7 +3,6 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://iechub.rfi.it https://api.allorigins.win https://corsproxy.io https://api.codetabs.com; manifest-src 'self'; base-uri 'none'; form-action 'none';">
   <title>Monza</title>
   <link rel="manifest" href="./manifest.json">
   <meta name="theme-color" content="#ffffff">
@@ -51,11 +50,11 @@
         'corsproxy.io',
         'api.codetabs.com'
       ]);
-      const TIMEOUT_PROXY_MS = 4500;
-      const MAX_HTML_BYTES = 2 * 1024 * 1024;
+      const TIMEOUT_PROXY_MS = 8000;
+      const MAX_HTML_BYTES = 3 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
-      const RIPROVA_ERRORE_MS = 1500;
+      const RIPROVA_ERRORE_MS = 2000;
 
       const box = document.getElementById('contenuto');
       const statoVisivo = document.getElementById('stato-visivo');
@@ -64,6 +63,7 @@
       let timerInserimento = null;
       let timerRiprova = null;
       let richiestaId = 0;
+      let inEsecuzione = false;
 
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
@@ -289,6 +289,8 @@
       }
 
       async function aggiornaInPrimoPiano() {
+        if (inEsecuzione) return;
+        inEsecuzione = true;
         const token = ++richiestaId;
         cancellaTimer();
 
@@ -308,10 +310,17 @@
         } catch (_) {
           if (token !== richiestaId || document.visibilityState !== 'visible') return;
           box.textContent = '';
+          statoVisivo.textContent = 'Nuovo tentativo in corso...';
           timerRiprova = setTimeout(() => {
             if (token !== richiestaId || document.visibilityState !== 'visible') return;
+            inEsecuzione = false;
             aggiornaInPrimoPiano();
           }, RIPROVA_ERRORE_MS);
+          return;
+        } finally {
+          if (token === richiestaId) {
+            inEsecuzione = false;
+          }
         }
       }
 
@@ -320,6 +329,7 @@
           aggiornaInPrimoPiano();
         } else {
           richiestaId++;
+          inEsecuzione = false;
           cancellaTimer();
           svuotaTutto('');
         }
