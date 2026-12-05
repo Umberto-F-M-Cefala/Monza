@@ -61,11 +61,11 @@
       ]);
 
       const STORAGE_AFFIDABILITA_KEY = 'monza_proxy_affidabilita_v1';
-      const TIMEOUT_SINGOLA_RICHIESTA_MS = 7000;
+      const TIMEOUT_SINGOLA_RICHIESTA_MS = 15000;
       const MAX_HTML_BYTES = 3 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
-      const MAX_TENTATIVI_CICLO = 3;
+      const MAX_TENTATIVI_CICLO = 2;
 
       const box = document.getElementById('contenuto');
       const statoVisivo = document.getElementById('stato-visivo');
@@ -427,6 +427,10 @@
             cache: 'no-store',
             credentials: 'omit',
             referrerPolicy: 'no-referrer',
+            headers: {
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'it-IT,it;q=0.9,en;q=0.5'
+            },
             signal: controller.signal
           });
           if (!res.ok) {
@@ -435,7 +439,7 @@
           return await leggiTestoConLimiteByte(res, MAX_HTML_BYTES);
         } catch (err) {
           if (err?.name === 'AbortError' && !cicloSignal?.aborted) {
-            throw new Error(`Timeout (${timeoutMs / 1000}s)`);
+            throw new Error(`Timeout (${Math.round(timeoutMs / 1000)}s)`);
           }
           throw err;
         } finally {
@@ -446,7 +450,7 @@
         }
       }
 
-      function getCandidatiSequenziali(cacheBusterUrl) {
+      function getCandidatiSequenziali(targetUrl) {
         const punteggi = caricaPunteggiProxy();
         const proxyOrdinati = PROXY_BUILDERS
           .map((item, idx) => ({
@@ -454,7 +458,7 @@
             nome: item.id,
             idxOriginale: idx,
             punteggio: typeof punteggi[item.id] === 'number' ? punteggi[item.id] : 0,
-            url: item.build(cacheBusterUrl)
+            url: item.build(targetUrl)
           }))
           .sort((a, b) => {
             if (b.punteggio !== a.punteggio) return b.punteggio - a.punteggio;
@@ -462,14 +466,13 @@
           });
 
         return [
-          { proxyId: null, nome: 'RFI diretto', punteggio: null, url: cacheBusterUrl },
+          { proxyId: null, nome: 'RFI diretto', punteggio: null, url: targetUrl },
           ...proxyOrdinati
         ];
       }
 
       async function scaricaHtmlConFallback(cicloSignal) {
-        const cacheBusterUrl = `${RFI_URL}&_=${Date.now()}`;
-        const candidati = getCandidatiSequenziali(cacheBusterUrl);
+        const candidati = getCandidatiSequenziali(RFI_URL);
         let ultimoErrore = null;
 
         for (let i = 0; i < candidati.length; i++) {
@@ -562,7 +565,7 @@
 
           box.textContent = '';
           if (tentativo < MAX_TENTATIVI_CICLO) {
-            const attesaMs = tentativo * 1500;
+            const attesaMs = tentativo * 2000;
             aggiornaStatoDettagliato(`Ciclo ${tentativo} fallito. Riprovo tra ${attesaMs / 1000}s...`);
             timerRiprova = setTimeout(() => {
               if (token !== richiestaId || document.visibilityState !== 'visible') return;
