@@ -1,6 +1,8 @@
 {
+  "id": "./",
   "name": "Monza",
   "short_name": "Monza",
+  "lang": "it-IT",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
