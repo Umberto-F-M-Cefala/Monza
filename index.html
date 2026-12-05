@@ -38,30 +38,8 @@
     (() => {
       'use strict';
 
-      const PLACE_ID = '1841';
-      const RFI_URL = `https://iechub.rfi.it/ArriviPartenze/arrivalsdepartures/Monitor?placeId=${encodeURIComponent(PLACE_ID)}&arrivals=False`;
-
-      const PROXY_BUILDERS = [
-        { id: 'allorigins', build: (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}` },
-        { id: 'corsproxy', build: (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}` },
-        { id: 'codetabs', build: (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}` },
-        { id: 'cors_x2u', build: (target) => `https://cors.x2u.in/${target}` },
-        { id: 'thingproxy', build: (target) => `https://thingproxy.freeboard.io/fetch/${target}` },
-        { id: 'yacdn', build: (target) => `https://yacdn.org/proxy/${target}` }
-      ];
-
-      const ALLOWED_HOSTS = new Set([
-        'iechub.rfi.it',
-        'api.allorigins.win',
-        'corsproxy.io',
-        'api.codetabs.com',
-        'cors.x2u.in',
-        'thingproxy.freeboard.io',
-        'yacdn.org'
-      ]);
-
-      const STORAGE_AFFIDABILITA_KEY = 'monza_proxy_affidabilita_v1';
-      const TIMEOUT_SINGOLA_RICHIESTA_MS = 15000;
+      const API_RFI_URL = './api/rfi.php';
+      const TIMEOUT_RICHIESTA_MS = 15000;
       const MAX_HTML_BYTES = 3 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
@@ -91,8 +69,8 @@
 
       function aggiornaStatoDettagliato(messaggio) {
         logAttivita.push(`[${oraCorrenteBreve()}] ${messaggio}`);
-        if (logAttivita.length > 14) {
-          logAttivita = logAttivita.slice(-14);
+        if (logAttivita.length > 12) {
+          logAttivita = logAttivita.slice(-12);
         }
         statoVisivo.textContent = logAttivita.join('\n');
       }
@@ -104,35 +82,6 @@
         } else {
           statoVisivo.textContent = '';
         }
-      }
-
-      function caricaPunteggiProxy() {
-        const punteggi = {};
-        try {
-          const grezzo = localStorage.getItem(STORAGE_AFFIDABILITA_KEY);
-          if (!grezzo) return punteggi;
-          const parsed = JSON.parse(grezzo);
-          if (parsed && typeof parsed === 'object') {
-            for (const item of PROXY_BUILDERS) {
-              const val = parsed[item.id];
-              if (typeof val === 'number' && Number.isFinite(val)) {
-                punteggi[item.id] = val;
-              }
-            }
-          }
-        } catch (_) {}
-        return punteggi;
-      }
-
-      function salvaEsitoProxy(proxyId, successo) {
-        if (!proxyId) return;
-        const punteggi = caricaPunteggiProxy();
-        const attuale = typeof punteggi[proxyId] === 'number' ? punteggi[proxyId] : 0;
-        const aggiornato = successo ? Math.min(attuale + 2, 20) : Math.max(attuale - 3, -20);
-        punteggi[proxyId] = aggiornato;
-        try {
-          localStorage.setItem(STORAGE_AFFIDABILITA_KEY, JSON.stringify(punteggi));
-        } catch (_) {}
       }
 
       function cancellaTimer() {
@@ -270,24 +219,19 @@
         );
 
         if (!righe.length && !tabellaBody) {
-          const titoloPagina = (doc.querySelector('title')?.textContent || '').trim().slice(0, 50);
-          throw new Error(`Struttura HTML RFI non riconosciuta (titolo: "${titoloPagina || 'vuoto'}")`);
+          throw new Error('Struttura HTML RFI non riconosciuta');
         }
 
         const treni = [];
-        let righeConNumero = 0;
-        let righeConFermate = 0;
 
         for (const row of righe) {
           const numero = (row.querySelector('#RTreno')?.textContent || '').trim().slice(0, 12);
           if (!numero) continue;
-          righeConNumero++;
 
           const fermateRaw = (row.querySelector('.testoinfoaggiuntive')?.textContent || '')
             .replace(/FERMA\s*A\s*:/i, '')
             .trim();
           if (!fermateRaw) continue;
-          righeConFermate++;
 
           const primaFermataRaw = fermateRaw.split(' - ').map((s) => s.trim()).filter(Boolean)[0] || '';
           if (!/SESTO\s*(S\.?|SAN)\s*GIOVANNI/i.test(primaFermataRaw)) continue;
@@ -318,9 +262,7 @@
           });
         }
 
-        aggiornaStatoDettagliato(
-          `Righe valide: ${righeConNumero}, con fermate: ${righeConFermate}, prima fermata Sesto SG: ${treni.length}`
-        );
+        aggiornaStatoDettagliato(`Prima fermata Sesto San Giovanni: ${treni.length}`);
 
         treni.sort((a, b) => a._timestamp - b._timestamp);
         return treni.slice(0, 3).map(({ _timestamp, ...item }) => item);
@@ -363,15 +305,6 @@
         return frammento;
       }
 
-      function isUrlSicura(urlStr) {
-        try {
-          const parsed = new URL(urlStr);
-          return parsed.protocol === 'https:' && ALLOWED_HOSTS.has(parsed.hostname);
-        } catch (_) {
-          return false;
-        }
-      }
-
       async function leggiTestoConLimiteByte(response, maxBytes) {
         if (!response.body || typeof response.body.getReader !== 'function') {
           const testo = await response.text();
@@ -405,11 +338,7 @@
         return risultato;
       }
 
-      async function fetchConTimeout(url, timeoutMs, cicloSignal) {
-        if (!isUrlSicura(url)) {
-          throw new Error('URL non autorizzato');
-        }
-
+      async function scaricaHtmlDaApi(cicloSignal) {
         const controller = new AbortController();
         const onAbortCiclo = () => controller.abort();
         if (cicloSignal) {
@@ -420,26 +349,39 @@
           }
         }
 
-        const idTimeout = setTimeout(() => controller.abort(), timeoutMs);
+        const idTimeout = setTimeout(() => controller.abort(), TIMEOUT_RICHIESTA_MS);
+        const inizioMs = Date.now();
+        aggiornaStatoDettagliato('Richiesta a ./api/rfi.php...');
+
         try {
-          const res = await fetch(url, {
+          const res = await fetch(API_RFI_URL, {
             method: 'GET',
             cache: 'no-store',
-            credentials: 'omit',
+            credentials: 'same-origin',
             referrerPolicy: 'no-referrer',
             headers: {
               Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-              'Accept-Language': 'it-IT,it;q=0.9,en;q=0.5'
+              'Accept-Language': 'it-IT,it;q=0.9'
             },
             signal: controller.signal
           });
+
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
           }
-          return await leggiTestoConLimiteByte(res, MAX_HTML_BYTES);
+
+          const testo = await leggiTestoConLimiteByte(res, MAX_HTML_BYTES);
+          const durataMs = Date.now() - inizioMs;
+          aggiornaStatoDettagliato(`Risposta ricevuta da ./api/rfi.php in ${durataMs} ms.`);
+
+          if (!testo || (!testo.includes('bodyTabId') && !testo.includes('monitor'))) {
+            throw new Error('Risposta priva della tabella RFI');
+          }
+
+          return { htmlText: testo, durataMs };
         } catch (err) {
           if (err?.name === 'AbortError' && !cicloSignal?.aborted) {
-            throw new Error(`Timeout (${Math.round(timeoutMs / 1000)}s)`);
+            throw new Error(`Timeout (${Math.round(TIMEOUT_RICHIESTA_MS / 1000)}s)`);
           }
           throw err;
         } finally {
@@ -448,82 +390,6 @@
             cicloSignal.removeEventListener('abort', onAbortCiclo);
           }
         }
-      }
-
-      function getCandidatiSequenziali(targetUrl) {
-        const punteggi = caricaPunteggiProxy();
-        const proxyOrdinati = PROXY_BUILDERS
-          .map((item, idx) => ({
-            proxyId: item.id,
-            nome: item.id,
-            idxOriginale: idx,
-            punteggio: typeof punteggi[item.id] === 'number' ? punteggi[item.id] : 0,
-            url: item.build(targetUrl)
-          }))
-          .sort((a, b) => {
-            if (b.punteggio !== a.punteggio) return b.punteggio - a.punteggio;
-            return a.idxOriginale - b.idxOriginale;
-          });
-
-        return [
-          { proxyId: null, nome: 'RFI diretto', punteggio: null, url: targetUrl },
-          ...proxyOrdinati
-        ];
-      }
-
-      async function scaricaHtmlConFallback(cicloSignal) {
-        const candidati = getCandidatiSequenziali(RFI_URL);
-        let ultimoErrore = null;
-
-        for (let i = 0; i < candidati.length; i++) {
-          const candidato = candidati[i];
-          if (cicloSignal.aborted) {
-            throw new DOMException('Richiesta annullata', 'AbortError');
-          }
-
-          const infoPunteggio = candidato.punteggio !== null ? ` (affidabilità: ${candidato.punteggio})` : '';
-          aggiornaStatoDettagliato(`Sorgente ${i + 1}/${candidati.length}: ${candidato.nome}${infoPunteggio}...`);
-
-          const inizioMs = Date.now();
-          try {
-            const testo = await fetchConTimeout(candidato.url, TIMEOUT_SINGOLA_RICHIESTA_MS, cicloSignal);
-            const durataMs = Date.now() - inizioMs;
-            const valido = Boolean(testo && (testo.includes('bodyTabId') || testo.includes('monitor')));
-
-            if (valido) {
-              if (candidato.proxyId) {
-                salvaEsitoProxy(candidato.proxyId, true);
-              }
-              aggiornaStatoDettagliato(`Successo con ${candidato.nome} in ${durataMs} ms.`);
-              return { htmlText: testo, sorgente: candidato.nome, durataMs };
-            }
-
-            if (candidato.proxyId) {
-              salvaEsitoProxy(candidato.proxyId, false);
-            }
-            const motivo = `HTML senza tabella RFI (${testo.length} byte)`;
-            aggiornaStatoDettagliato(`${candidato.nome} scartato: ${motivo}.`);
-            throw new Error(motivo);
-          } catch (err) {
-            if (cicloSignal.aborted || err?.name === 'AbortError') {
-              throw err;
-            }
-            if (candidato.proxyId) {
-              salvaEsitoProxy(candidato.proxyId, false);
-            }
-            const msgErrore = err?.message || 'Errore sconosciuto';
-            aggiornaStatoDettagliato(`${candidato.nome} fallito: ${msgErrore}.`);
-            ultimoErrore = err;
-          }
-        }
-
-        throw ultimoErrore || new Error('Tutti i tentativi di recupero sono falliti');
-      }
-
-      async function scaricaTreni(cicloSignal) {
-        const { htmlText, sorgente, durataMs } = await scaricaHtmlConFallback(cicloSignal);
-        const treni = elaboraHtmlRfi(htmlText, new Date());
-        return { treni, sorgente, durataMs };
       }
 
       async function aggiornaInPrimoPiano(tentativo = 1) {
@@ -537,24 +403,27 @@
         controllerCicloAttivo = controller;
 
         if (tentativo === 1) {
-          svuotaTutto(`Aggiornamento in corso (ciclo 1/${MAX_TENTATIVI_CICLO})...`);
+          svuotaTutto(`Aggiornamento in corso (tentativo 1/${MAX_TENTATIVI_CICLO})...`);
         } else {
           box.textContent = '';
-          aggiornaStatoDettagliato(`Nuovo ciclo di tentativi (${tentativo}/${MAX_TENTATIVI_CICLO})...`);
+          aggiornaStatoDettagliato(`Nuovo tentativo (${tentativo}/${MAX_TENTATIVI_CICLO})...`);
         }
 
         try {
-          const { treni, sorgente, durataMs } = await scaricaTreni(controller.signal);
+          const { htmlText, durataMs } = await scaricaHtmlDaApi(controller.signal);
           if (token !== richiestaId || document.visibilityState !== 'visible') return;
 
-          aggiornaStatoDettagliato(`Preparazione lettura vocale (attesa ${INSERIMENTO_MS} ms)...`);
+          const treni = elaboraHtmlRfi(htmlText, new Date());
+          if (token !== richiestaId || document.visibilityState !== 'visible') return;
+
+          aggiornaStatoDettagliato(`Preparazione lettura vocale (${INSERIMENTO_MS} ms)...`);
 
           timerInserimento = setTimeout(() => {
             if (token !== richiestaId || document.visibilityState !== 'visible') return;
             box.textContent = '';
             box.appendChild(costruisciNodiTesto(treni));
             aggiornaStatoDettagliato(
-              `Completato via ${sorgente} (${durataMs} ms) - Treni mostrati: ${treni.length}. Pulizia tra 30s.`
+              `Completato via ./api/rfi.php (${durataMs} ms) - Treni mostrati: ${treni.length}. Pulizia tra 30s.`
             );
             pianificaPulizia30s();
           }, INSERIMENTO_MS);
@@ -564,9 +433,12 @@
           }
 
           box.textContent = '';
+          const msg = err?.message || 'Errore sconosciuto';
+          aggiornaStatoDettagliato(`Tentativo ${tentativo} fallito: ${msg}.`);
+
           if (tentativo < MAX_TENTATIVI_CICLO) {
             const attesaMs = tentativo * 2000;
-            aggiornaStatoDettagliato(`Ciclo ${tentativo} fallito. Riprovo tra ${attesaMs / 1000}s...`);
+            aggiornaStatoDettagliato(`Riprovo tra ${attesaMs / 1000}s...`);
             timerRiprova = setTimeout(() => {
               if (token !== richiestaId || document.visibilityState !== 'visible') return;
               aggiornaInPrimoPiano(tentativo + 1);
@@ -574,7 +446,7 @@
             return;
           }
 
-          aggiornaStatoDettagliato('Tutti i cicli falliti. Dati non disponibili al momento.');
+          aggiornaStatoDettagliato('Dati non disponibili al momento.');
           pianificaPulizia30s();
         }
       }
