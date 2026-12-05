@@ -69,8 +69,8 @@
 
       function aggiornaStatoDettagliato(messaggio) {
         logAttivita.push(`[${oraCorrenteBreve()}] ${messaggio}`);
-        if (logAttivita.length > 12) {
-          logAttivita = logAttivita.slice(-12);
+        if (logAttivita.length > 14) {
+          logAttivita = logAttivita.slice(-14);
         }
         statoVisivo.textContent = logAttivita.join('\n');
       }
@@ -201,6 +201,12 @@
         };
       }
 
+      function estraiDiagnosticaHtml(doc) {
+        const titolo = (doc.querySelector('title')?.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+        const testoCorpo = (doc.body?.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 140);
+        return `titolo="${titolo || 'nessuno'}" | testo="${testoCorpo || 'vuoto'}"`;
+      }
+
       function elaboraHtmlRfi(htmlText, rif = new Date()) {
         if (typeof htmlText !== 'string' || htmlText.length === 0 || htmlText.length > MAX_HTML_BYTES) {
           throw new Error('Contenuto HTML non valido o troppo grande');
@@ -219,7 +225,7 @@
         );
 
         if (!righe.length && !tabellaBody) {
-          throw new Error('Struttura HTML RFI non riconosciuta');
+          throw new Error(`Struttura HTML RFI non riconosciuta (${estraiDiagnosticaHtml(doc)})`);
         }
 
         const treni = [];
