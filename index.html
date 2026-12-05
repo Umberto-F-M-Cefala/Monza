@@ -19,6 +19,7 @@
       color: #000000;
       font-size: 0.9rem;
       margin-bottom: 12px;
+      white-space: pre-line;
     }
     .treno-blocco {
       border-bottom: 1px solid #000000;
@@ -74,9 +75,35 @@
       let timerRiprova = null;
       let richiestaId = 0;
       let controllerCicloAttivo = null;
+      let logAttivita = [];
 
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
+      }
+
+      function oraCorrenteBreve() {
+        return new Date().toLocaleTimeString('it-IT', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        });
+      }
+
+      function aggiornaStatoDettagliato(messaggio) {
+        logAttivita.push(`[${oraCorrenteBreve()}] ${messaggio}`);
+        if (logAttivita.length > 14) {
+          logAttivita = logAttivita.slice(-14);
+        }
+        statoVisivo.textContent = logAttivita.join('\n');
+      }
+
+      function resetLogStato(messaggioIniziale = '') {
+        logAttivita = [];
+        if (messaggioIniziale) {
+          aggiornaStatoDettagliato(messaggioIniziale);
+        } else {
+          statoVisivo.textContent = '';
+        }
       }
 
       function caricaPunteggiProxy() {
@@ -134,7 +161,7 @@
 
       function svuotaTutto(messaggioStato = '') {
         box.textContent = '';
-        statoVisivo.textContent = messaggioStato;
+        resetLogStato(messaggioStato);
       }
 
       function pianificaPulizia30s() {
@@ -206,8 +233,6 @@
         const prevista = new Date(rif);
         prevista.setHours(ore, minuti, 0, 0);
 
-        // Sposta al giorno successivo solo se l'orario previsto è molto antecedente
-        // rispetto all'ora attuale (es. treni delle 23:xx visualizzati poco dopo mezzanotte).
         const differenzaMs = prevista.getTime() - rif.getTime();
         const sogliaGiornoSuccessivoMs = -18 * 60 * 60 * 1000;
         if (differenzaMs < sogliaGiornoSuccessivoMs) {
@@ -232,24 +257,37 @@
           throw new Error('Contenuto HTML non valido o troppo grande');
         }
 
+        aggiornaStatoDettagliato(`Parsing HTML (${htmlText.length} caratteri)...`);
+
         const doc = new DOMParser().parseFromString(htmlText, 'text/html');
         doc.querySelectorAll('script, iframe, object, embed, link[rel="import"]').forEach((el) => el.remove());
 
+        const tabellaBody = doc.querySelector('#bodyTabId');
         const righe = Array.from(doc.querySelectorAll('#bodyTabId tr[name="treno"]')).slice(0, 120);
-        if (!righe.length && !doc.querySelector('#bodyTabId')) {
-          throw new Error('Struttura HTML RFI non riconosciuta');
+
+        aggiornaStatoDettagliato(
+          `Tabella #bodyTabId: ${tabellaBody ? 'trovata' : 'assente'} | Righe treno: ${righe.length}`
+        );
+
+        if (!righe.length && !tabellaBody) {
+          const titoloPagina = (doc.querySelector('title')?.textContent || '').trim().slice(0, 50);
+          throw new Error(`Struttura HTML RFI non riconosciuta (titolo: "${titoloPagina || 'vuoto'}")`);
         }
 
         const treni = [];
+        let righeConNumero = 0;
+        let righeConFermate = 0;
 
         for (const row of righe) {
           const numero = (row.querySelector('#RTreno')?.textContent || '').trim().slice(0, 12);
           if (!numero) continue;
+          righeConNumero++;
 
           const fermateRaw = (row.querySelector('.testoinfoaggiuntive')?.textContent || '')
             .replace(/FERMA\s*A\s*:/i, '')
             .trim();
           if (!fermateRaw) continue;
+          righeConFermate++;
 
           const primaFermataRaw = fermateRaw.split(' - ').map((s) => s.trim()).filter(Boolean)[0] || '';
           if (!/SESTO\s*(S\.?|SAN)\s*GIOVANNI/i.test(primaFermataRaw)) continue;
@@ -279,6 +317,10 @@
             _timestamp: arrivo.timestamp
           });
         }
+
+        aggiornaStatoDettagliato(
+          `Righe valide: ${righeConNumero}, con fermate: ${righeConFermate}, prima fermata Sesto SG: ${treni.length}`
+        );
 
         treni.sort((a, b) => a._timestamp - b._timestamp);
         return treni.slice(0, 3).map(({ _timestamp, ...item }) => item);
@@ -391,6 +433,11 @@
             throw new Error(`HTTP ${res.status}`);
           }
           return await leggiTestoConLimiteByte(res, MAX_HTML_BYTES);
+        } catch (err) {
+          if (err?.name === 'AbortError' && !cicloSignal?.aborted) {
+            throw new Error(`Timeout (${timeoutMs / 1000}s)`);
+          }
+          throw err;
         } finally {
           clearTimeout(idTimeout);
           if (cicloSignal) {
@@ -404,6 +451,7 @@
         const proxyOrdinati = PROXY_BUILDERS
           .map((item, idx) => ({
             proxyId: item.id,
+            nome: item.id,
             idxOriginale: idx,
             punteggio: typeof punteggi[item.id] === 'number' ? punteggi[item.id] : 0,
             url: item.build(cacheBusterUrl)
@@ -414,7 +462,7 @@
           });
 
         return [
-          { proxyId: null, url: cacheBusterUrl },
+          { proxyId: null, nome: 'RFI diretto', punteggio: null, url: cacheBusterUrl },
           ...proxyOrdinati
         ];
       }
@@ -424,24 +472,35 @@
         const candidati = getCandidatiSequenziali(cacheBusterUrl);
         let ultimoErrore = null;
 
-        for (const candidato of candidati) {
+        for (let i = 0; i < candidati.length; i++) {
+          const candidato = candidati[i];
           if (cicloSignal.aborted) {
             throw new DOMException('Richiesta annullata', 'AbortError');
           }
 
+          const infoPunteggio = candidato.punteggio !== null ? ` (affidabilità: ${candidato.punteggio})` : '';
+          aggiornaStatoDettagliato(`Sorgente ${i + 1}/${candidati.length}: ${candidato.nome}${infoPunteggio}...`);
+
+          const inizioMs = Date.now();
           try {
             const testo = await fetchConTimeout(candidato.url, TIMEOUT_SINGOLA_RICHIESTA_MS, cicloSignal);
+            const durataMs = Date.now() - inizioMs;
             const valido = Boolean(testo && (testo.includes('bodyTabId') || testo.includes('monitor')));
+
             if (valido) {
               if (candidato.proxyId) {
                 salvaEsitoProxy(candidato.proxyId, true);
               }
-              return testo;
+              aggiornaStatoDettagliato(`Successo con ${candidato.nome} in ${durataMs} ms.`);
+              return { htmlText: testo, sorgente: candidato.nome, durataMs };
             }
+
             if (candidato.proxyId) {
               salvaEsitoProxy(candidato.proxyId, false);
             }
-            throw new Error('Risposta priva della tabella RFI');
+            const motivo = `HTML senza tabella RFI (${testo.length} byte)`;
+            aggiornaStatoDettagliato(`${candidato.nome} scartato: ${motivo}.`);
+            throw new Error(motivo);
           } catch (err) {
             if (cicloSignal.aborted || err?.name === 'AbortError') {
               throw err;
@@ -449,6 +508,8 @@
             if (candidato.proxyId) {
               salvaEsitoProxy(candidato.proxyId, false);
             }
+            const msgErrore = err?.message || 'Errore sconosciuto';
+            aggiornaStatoDettagliato(`${candidato.nome} fallito: ${msgErrore}.`);
             ultimoErrore = err;
           }
         }
@@ -457,8 +518,9 @@
       }
 
       async function scaricaTreni(cicloSignal) {
-        const htmlText = await scaricaHtmlConFallback(cicloSignal);
-        return elaboraHtmlRfi(htmlText, new Date());
+        const { htmlText, sorgente, durataMs } = await scaricaHtmlConFallback(cicloSignal);
+        const treni = elaboraHtmlRfi(htmlText, new Date());
+        return { treni, sorgente, durataMs };
       }
 
       async function aggiornaInPrimoPiano(tentativo = 1) {
@@ -472,21 +534,25 @@
         controllerCicloAttivo = controller;
 
         if (tentativo === 1) {
-          svuotaTutto('Aggiornamento in corso...');
+          svuotaTutto(`Aggiornamento in corso (ciclo 1/${MAX_TENTATIVI_CICLO})...`);
         } else {
           box.textContent = '';
-          statoVisivo.textContent = `Nuovo tentativo ${tentativo} di ${MAX_TENTATIVI_CICLO}...`;
+          aggiornaStatoDettagliato(`Nuovo ciclo di tentativi (${tentativo}/${MAX_TENTATIVI_CICLO})...`);
         }
 
         try {
-          const treni = await scaricaTreni(controller.signal);
+          const { treni, sorgente, durataMs } = await scaricaTreni(controller.signal);
           if (token !== richiestaId || document.visibilityState !== 'visible') return;
+
+          aggiornaStatoDettagliato(`Preparazione lettura vocale (attesa ${INSERIMENTO_MS} ms)...`);
 
           timerInserimento = setTimeout(() => {
             if (token !== richiestaId || document.visibilityState !== 'visible') return;
             box.textContent = '';
             box.appendChild(costruisciNodiTesto(treni));
-            statoVisivo.textContent = `Aggiornato alle ${new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+            aggiornaStatoDettagliato(
+              `Completato via ${sorgente} (${durataMs} ms) - Treni mostrati: ${treni.length}. Pulizia tra 30s.`
+            );
             pianificaPulizia30s();
           }, INSERIMENTO_MS);
         } catch (err) {
@@ -497,6 +563,7 @@
           box.textContent = '';
           if (tentativo < MAX_TENTATIVI_CICLO) {
             const attesaMs = tentativo * 1500;
+            aggiornaStatoDettagliato(`Ciclo ${tentativo} fallito. Riprovo tra ${attesaMs / 1000}s...`);
             timerRiprova = setTimeout(() => {
               if (token !== richiestaId || document.visibilityState !== 'visible') return;
               aggiornaInPrimoPiano(tentativo + 1);
@@ -504,7 +571,7 @@
             return;
           }
 
-          statoVisivo.textContent = 'Dati non disponibili al momento.';
+          aggiornaStatoDettagliato('Tutti i cicli falliti. Dati non disponibili al momento.');
           pianificaPulizia30s();
         }
       }
