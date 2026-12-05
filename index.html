@@ -55,12 +55,14 @@
       const MAX_HTML_BYTES = 2 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
+      const RIPROVA_ERRORE_MS = 1500;
 
       const box = document.getElementById('contenuto');
       const statoVisivo = document.getElementById('stato-visivo');
 
       let timerPulizia = null;
       let timerInserimento = null;
+      let timerRiprova = null;
       let richiestaId = 0;
 
       if ('serviceWorker' in navigator) {
@@ -75,6 +77,10 @@
         if (timerInserimento !== null) {
           clearTimeout(timerInserimento);
           timerInserimento = null;
+        }
+        if (timerRiprova !== null) {
+          clearTimeout(timerRiprova);
+          timerRiprova = null;
         }
       }
 
@@ -301,16 +307,11 @@
           }, INSERIMENTO_MS);
         } catch (_) {
           if (token !== richiestaId || document.visibilityState !== 'visible') return;
-          timerInserimento = setTimeout(() => {
+          box.textContent = '';
+          timerRiprova = setTimeout(() => {
             if (token !== richiestaId || document.visibilityState !== 'visible') return;
-            box.textContent = '';
-            const p = document.createElement('p');
-            p.className = 'riga';
-            p.textContent = 'Errore nel caricamento dei dati.';
-            box.appendChild(p);
-            statoVisivo.textContent = 'Errore di rete o blocco proxy CORS.';
-            pianificaPulizia30s();
-          }, INSERIMENTO_MS);
+            aggiornaInPrimoPiano();
+          }, RIPROVA_ERRORE_MS);
         }
       }
 
