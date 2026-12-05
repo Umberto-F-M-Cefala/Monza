@@ -42,13 +42,19 @@
       const PROXY_BUILDERS = [
         (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`,
         (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}`,
-        (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`
+        (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`,
+        (target) => `https://cors.x2u.in/${target}`,
+        (target) => `https://thingproxy.freeboard.io/fetch/${target}`,
+        (target) => `https://yacdn.org/proxy/${target}`
       ];
       const ALLOWED_HOSTS = new Set([
         'iechub.rfi.it',
         'api.allorigins.win',
         'corsproxy.io',
-        'api.codetabs.com'
+        'api.codetabs.com',
+        'cors.x2u.in',
+        'thingproxy.freeboard.io',
+        'yacdn.org'
       ]);
       const TIMEOUT_PROXY_MS = 7000;
       const MAX_HTML_BYTES = 3 * 1024 * 1024;
