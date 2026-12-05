@@ -38,7 +38,7 @@
     (() => {
       'use strict';
 
-      const API_RFI_URL = './api/rfi.php';
+      const API_RFI_URL = './rfi.php';
       const TIMEOUT_RICHIESTA_MS = 15000;
       const MAX_HTML_BYTES = 3 * 1024 * 1024;
       const PULIZIA_MS = 30000;
@@ -351,7 +351,7 @@
 
         const idTimeout = setTimeout(() => controller.abort(), TIMEOUT_RICHIESTA_MS);
         const inizioMs = Date.now();
-        aggiornaStatoDettagliato('Richiesta a ./api/rfi.php...');
+        aggiornaStatoDettagliato('Richiesta a ./rfi.php...');
 
         try {
           const res = await fetch(API_RFI_URL, {
@@ -372,7 +372,7 @@
 
           const testo = await leggiTestoConLimiteByte(res, MAX_HTML_BYTES);
           const durataMs = Date.now() - inizioMs;
-          aggiornaStatoDettagliato(`Risposta ricevuta da ./api/rfi.php in ${durataMs} ms.`);
+          aggiornaStatoDettagliato(`Risposta ricevuta da ./rfi.php in ${durataMs} ms.`);
 
           if (!testo || (!testo.includes('bodyTabId') && !testo.includes('monitor'))) {
             throw new Error('Risposta priva della tabella RFI');
@@ -423,7 +423,7 @@
             box.textContent = '';
             box.appendChild(costruisciNodiTesto(treni));
             aggiornaStatoDettagliato(
-              `Completato via ./api/rfi.php (${durataMs} ms) - Treni mostrati: ${treni.length}. Pulizia tra 30s.`
+              `Completato via ./rfi.php (${durataMs} ms) - Treni mostrati: ${treni.length}. Pulizia tra 30s.`
             );
             pianificaPulizia30s();
           }, INSERIMENTO_MS);
