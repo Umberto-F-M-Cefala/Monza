@@ -45,6 +45,11 @@
     (() => {
       const PLACE_ID = '1841';
       const RFI_URL = `https://iechub.rfi.it/ArriviPartenze/arrivalsdepartures/Monitor?placeId=${encodeURIComponent(PLACE_ID)}&arrivals=False`;
+      const PROXY_BUILDERS = [
+        (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`,
+        (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}`,
+        (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`
+      ];
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
 
@@ -205,12 +210,36 @@
         return frammento;
       }
 
-      async function scaricaTreni() {
-        const res = await fetch(RFI_URL, { cache: 'no-store' });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+      async function scaricaHtmlConFallback() {
+        const cacheBusterUrl = `${RFI_URL}&_=${Date.now()}`;
+        const urlsDaProvare = [
+          cacheBusterUrl,
+          ...PROXY_BUILDERS.map((build) => build(cacheBusterUrl))
+        ];
+
+        let ultimoErrore = null;
+
+        for (const url of urlsDaProvare) {
+          try {
+            const res = await fetch(url, { cache: 'no-store' });
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            const testo = await res.text();
+            if (testo && (testo.includes('bodyTabId') || testo.includes('monitor'))) {
+              return testo;
+            }
+            throw new Error('Risposta non valida o priva della tabella RFI');
+          } catch (err) {
+            ultimoErrore = err;
+          }
         }
-        const htmlText = await res.text();
+
+        throw ultimoErrore || new Error('Tutti i tentativi di recupero sono falliti');
+      }
+
+      async function scaricaTreni() {
+        const htmlText = await scaricaHtmlConFallback();
         return elaboraHtmlRfi(htmlText, new Date());
       }
 
@@ -240,7 +269,7 @@
             p.className = 'riga';
             p.textContent = 'Errore nel caricamento dei dati.';
             box.appendChild(p);
-            statoVisivo.textContent = 'Errore di rete o blocco CORS del browser.';
+            statoVisivo.textContent = 'Errore di rete o blocco proxy CORS.';
             pianificaPulizia30s();
           }, INSERIMENTO_MS);
         }
