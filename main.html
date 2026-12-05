@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monza</title>
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#0f172a">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f172a'/%3E%3Crect x='18' y='12' width='28' height='34' rx='6' fill='%2338bdf8'/%3E%3Ccircle cx='25' cy='40' r='3' fill='%230f172a'/%3E%3Ccircle cx='39' cy='40' r='3' fill='%230f172a'/%3E%3C/svg%3E">
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      margin: 0;
+      padding: 16px;
+      line-height: 1.5;
+    }
+    button {
+      padding: 10px 16px;
+      font-size: 1rem;
+      margin-bottom: 10px;
+      cursor: pointer;
+    }
+    #stato-visivo {
+      color: #94a3b8;
+      font-size: 0.9rem;
+      margin-bottom: 12px;
+    }
+    .treno-blocco {
+      border-bottom: 1px solid #334155;
+      padding: 12px 0;
+    }
+    .riga {
+      margin: 2px 0;
+    }
+  </style>
+</head>
+<body>
+  <button type="button" id="btn-aggiorna">Aggiorna</button>
+  <div id="stato-visivo">Pronto.</div>
+  <main id="contenuto" aria-live="polite"></main>
+
+  <script>
+    (() => {
+      const PLACE_ID = '1841';
+      const RFI_URL = `https://iechub.rfi.it/ArriviPartenze/arrivalsdepartures/Monitor?placeId=${encodeURIComponent(PLACE_ID)}&arrivals=False`;
+      const PULIZIA_MS = 30000;
+      const INSERIMENTO_MS = 1000;
+
+      const box = document.getElementById('contenuto');
+      const statoVisivo = document.getElementById('stato-visivo');
+
+      let timerPulizia = null;
+      let timerInserimento = null;
+      let richiestaId = 0;
+
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
+
+      function cancellaTimer() {
+        if (timerPulizia !== null) {
+          clearTimeout(timerPulizia);
+          timerPulizia = null;
+        }
+        if (timerInserimento !== null) {
+          clearTimeout(timerInserimento);
+          timerInserimento = null;
+        }
+      }
+
+      function svuotaAreaLive(messaggioNeutro) {
+        box.textContent = '';
+        if (messaggioNeutro) {
+          statoVisivo.textContent = messaggioNeutro;
+        }
+      }
+
+      function pianificaPulizia30s() {
+        if (timerPulizia !== null) {
+          clearTimeout(timerPulizia);
+        }
+        timerPulizia = setTimeout(() => {
+          svuotaAreaLive('Dati ripuliti dopo 30 secondi.');
+        }, PULIZIA_MS);
+      }
+
+      function parseRitardoMinuti(ritardoRaw) {
+        if (!ritardoRaw) return 0;
+        const match = String(ritardoRaw).match(/(\d+)/);
+        return match ? parseInt(match[1], 10) : 0;
+      }
+
+      function calcolaArrivoEffettivo(orarioPrevistoHHMM, ritardoMinuti, rif = new Date()) {
+        if (!orarioPrevistoHHMM || !/^\d{1,2}:\d{2}$/.test(orarioPrevistoHHMM)) {
+          return {
+            oraEffettiva: orarioPrevistoHHMM || 'N/D',
+            timestamp: Number.MAX_SAFE_INTEGER
+          };
+        }
+        const [ore, minuti] = orarioPrevistoHHMM.split(':').map(Number);
+        const prevista = new Date(rif);
+        prevista.setHours(ore, minuti, 0, 0);
+
+        if (prevista.getTime() - rif.getTime() < -6 * 60 * 60 * 1000) {
+          prevista.setDate(prevista.getDate() + 1);
+        }
+
+        const effettiva = new Date(prevista.getTime() + ritardoMinuti * 60 * 1000);
+        const oraEffettiva = effettiva.toLocaleTimeString('it-IT', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false
+        });
+
+        return {
+          oraEffettiva,
+          timestamp: effettiva.getTime()
+        };
+      }
+
+      function elaboraHtmlRfi(htmlText, rif = new Date()) {
+        const doc = new DOMParser().parseFromString(htmlText, 'text/html');
+        const righe = Array.from(doc.querySelectorAll('#bodyTabId tr[name="treno"]'));
+        const treni = [];
+
+        for (const row of righe) {
+          const numero = (row.querySelector('#RTreno')?.textContent || '').trim();
+          if (!numero) continue;
+
+          const fermateRaw = (row.querySelector('.testoinfoaggiuntive')?.textContent || '')
+            .replace('FERMA A:', '')
+            .trim();
+          if (!fermateRaw) continue;
+
+          const primaFermataRaw = fermateRaw.split(' - ').map((s) => s.trim()).filter(Boolean)[0] || '';
+          if (!/SESTO\s*(S\.?|SAN)\s*GIOVANNI/i.test(primaFermataRaw)) continue;
+
+          const matchOra = primaFermataRaw.match(/\((\d{1,2}:\d{2})\)/);
+          const orarioRfi = (row.querySelector('#ROrario')?.textContent || '').trim();
+          const orarioBase = matchOra ? matchOra[1] : orarioRfi;
+
+          const destinazione = (row.querySelector('#RStazione div')?.textContent || '').trim();
+          const ritardoRaw = (row.querySelector('#RRitardo')?.textContent || '').trim();
+          const ritardoMinuti = parseRitardoMinuti(ritardoRaw);
+          const ritardo = ritardoMinuti > 0 ? `${ritardoMinuti} minuti` : 'Nessuno';
+          const binario = (row.querySelector('#RBinario div')?.textContent || '').trim() || 'Non indicato';
+
+          const imgLampeggio = row.querySelector('#RExLampeggio img.exlampeggio, #RExLampeggio img.exLampeggio');
+          const altVal = (imgLampeggio?.getAttribute('alt') || '').trim();
+          const inArrivo = imgLampeggio && /^si$/i.test(altVal) ? 'Sì' : 'No';
+
+          const arrivo = calcolaArrivoEffettivo(orarioBase, ritardoMinuti, rif);
+
+          treni.push({
+            treno: numero,
+            destinazione,
+            orario: arrivo.oraEffettiva,
+            ritardo,
+            binario,
+            inArrivo,
+            _timestamp: arrivo.timestamp
+          });
+        }
+
+        treni.sort((a, b) => a._timestamp - b._timestamp);
+        return treni.slice(0, 3).map(({ _timestamp, ...item }) => item);
+      }
+
+      function costruisciNodiTesto(treni) {
+        const frammento = document.createDocumentFragment();
+
+        if (!treni.length) {
+          const p = document.createElement('p');
+          p.className = 'riga';
+          p.textContent = 'Nessun treno trovato con prima fermata Sesto San Giovanni.';
+          frammento.appendChild(p);
+          return frammento;
+        }
+
+        treni.slice(0, 3).forEach((t) => {
+          const section = document.createElement('section');
+          section.className = 'treno-blocco';
+
+          const campi = [
+            ['Treno', t.treno],
+            ['Destinazione', t.destinazione],
+            ['Orario', t.orario],
+            ['Ritardo', t.ritardo],
+            ['Binario', t.binario],
+            ['In arrivo', t.inArrivo]
+          ];
+
+          for (const [etichetta, valore] of campi) {
+            const p = document.createElement('p');
+            p.className = 'riga';
+            p.textContent = `${etichetta}: ${valore}`;
+            section.appendChild(p);
+          }
+
+          frammento.appendChild(section);
+        });
+
+        return frammento;
+      }
+
+      async function scaricaTreni() {
+        const res = await fetch(RFI_URL, { cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const htmlText = await res.text();
+        return elaboraHtmlRfi(htmlText, new Date());
+      }
+
+      async function aggiornaInPrimoPiano() {
+        const token = ++richiestaId;
+        cancellaTimer();
+
+        svuotaAreaLive('Aggiornamento in corso...');
+
+        try {
+          const treni = await scaricaTreni();
+          if (token !== richiestaId) return;
+
+          timerInserimento = setTimeout(() => {
+            if (token !== richiestaId) return;
+            box.textContent = '';
+            box.appendChild(costruisciNodiTesto(treni));
+            statoVisivo.textContent = `Aggiornato alle ${new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+            pianificaPulizia30s();
+          }, INSERIMENTO_MS);
+        } catch (_) {
+          if (token !== richiestaId) return;
+          timerInserimento = setTimeout(() => {
+            if (token !== richiestaId) return;
+            box.textContent = '';
+            const p = document.createElement('p');
+            p.className = 'riga';
+            p.textContent = 'Errore nel caricamento dei dati.';
+            box.appendChild(p);
+            statoVisivo.textContent = 'Errore di rete o blocco CORS del browser.';
+            pianificaPulizia30s();
+          }, INSERIMENTO_MS);
+        }
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          aggiornaInPrimoPiano();
+        } else {
+          cancellaTimer();
+        }
+      });
+
+      document.getElementById('btn-aggiorna').addEventListener('click', aggiornaInPrimoPiano);
+
+      window.addEventListener('DOMContentLoaded', () => {
+        if (document.visibilityState === 'visible') {
+          aggiornaInPrimoPiano();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
