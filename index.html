@@ -50,11 +50,11 @@
         'corsproxy.io',
         'api.codetabs.com'
       ]);
-      const TIMEOUT_PROXY_MS = 8000;
+      const TIMEOUT_PROXY_MS = 7000;
       const MAX_HTML_BYTES = 3 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
-      const RIPROVA_ERRORE_MS = 2000;
+      const MAX_TENTATIVI_CICLO = 3;
 
       const box = document.getElementById('contenuto');
       const statoVisivo = document.getElementById('stato-visivo');
@@ -63,7 +63,7 @@
       let timerInserimento = null;
       let timerRiprova = null;
       let richiestaId = 0;
-      let inEsecuzione = false;
+      let indiceProxyPreferito = null;
 
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
@@ -232,11 +232,19 @@
         }
       }
 
-      async function fetchConTimeout(url, timeoutMs) {
+      async function fetchConTimeout(url, timeoutMs, externalSignal) {
         if (!isUrlSicura(url)) {
           throw new Error('URL non autorizzato');
         }
         const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        if (externalSignal) {
+          if (externalSignal.aborted) {
+            controller.abort();
+          } else {
+            externalSignal.addEventListener('abort', onAbort, { once: true });
+          }
+        }
         const id = setTimeout(() => controller.abort(), timeoutMs);
         try {
           const res = await fetch(url, {
@@ -256,31 +264,75 @@
           return testo;
         } finally {
           clearTimeout(id);
+          if (externalSignal) {
+            externalSignal.removeEventListener('abort', onAbort);
+          }
         }
+      }
+
+      function getCandidatiOrdinati(cacheBusterUrl) {
+        const indiciProxy = PROXY_BUILDERS.map((_, idx) => idx);
+        if (
+          typeof indiceProxyPreferito === 'number' &&
+          indiceProxyPreferito >= 0 &&
+          indiceProxyPreferito < PROXY_BUILDERS.length
+        ) {
+          indiciProxy.sort((a, b) => {
+            if (a === indiceProxyPreferito) return -1;
+            if (b === indiceProxyPreferito) return 1;
+            return a - b;
+          });
+        }
+
+        const proxyCandidati = indiciProxy.map((proxyIdx) => ({
+          proxyIdx,
+          url: PROXY_BUILDERS[proxyIdx](cacheBusterUrl)
+        }));
+
+        return [
+          { proxyIdx: null, url: cacheBusterUrl },
+          ...proxyCandidati
+        ];
       }
 
       async function scaricaHtmlConFallback() {
         const cacheBusterUrl = `${RFI_URL}&_=${Date.now()}`;
-        const urlsDaProvare = [
-          cacheBusterUrl,
-          ...PROXY_BUILDERS.map((build) => build(cacheBusterUrl))
-        ];
+        const candidati = getCandidatiOrdinati(cacheBusterUrl);
+        const batchController = new AbortController();
 
-        let ultimoErrore = null;
+        return new Promise((resolve, reject) => {
+          let completati = 0;
+          let risolto = false;
+          let ultimoErrore = null;
 
-        for (const url of urlsDaProvare) {
-          try {
-            const testo = await fetchConTimeout(url, TIMEOUT_PROXY_MS);
-            if (testo && (testo.includes('bodyTabId') || testo.includes('monitor'))) {
-              return testo;
-            }
-            throw new Error('Risposta non valida o priva della tabella RFI');
-          } catch (err) {
-            ultimoErrore = err;
+          for (const candidato of candidati) {
+            fetchConTimeout(candidato.url, TIMEOUT_PROXY_MS, batchController.signal)
+              .then((testo) => {
+                if (risolto) return;
+                if (testo && (testo.includes('bodyTabId') || testo.includes('monitor'))) {
+                  risolto = true;
+                  if (candidato.proxyIdx !== null) {
+                    indiceProxyPreferito = candidato.proxyIdx;
+                  }
+                  batchController.abort();
+                  resolve(testo);
+                  return;
+                }
+                throw new Error('Risposta non valida o priva della tabella RFI');
+              })
+              .catch((err) => {
+                if (risolto) return;
+                if (candidato.proxyIdx !== null && candidato.proxyIdx === indiceProxyPreferito) {
+                  indiceProxyPreferito = null;
+                }
+                ultimoErrore = err;
+                completati += 1;
+                if (completati === candidati.length) {
+                  reject(ultimoErrore || new Error('Tutti i tentativi di recupero sono falliti'));
+                }
+              });
           }
-        }
-
-        throw ultimoErrore || new Error('Tutti i tentativi di recupero sono falliti');
+        });
       }
 
       async function scaricaTreni() {
@@ -288,13 +340,16 @@
         return elaboraHtmlRfi(htmlText, new Date());
       }
 
-      async function aggiornaInPrimoPiano() {
-        if (inEsecuzione) return;
-        inEsecuzione = true;
-        const token = ++richiestaId;
+      async function aggiornaInPrimoPiano(tentativo = 1) {
+        const token = richiestaId;
         cancellaTimer();
 
-        svuotaTutto('Aggiornamento in corso...');
+        if (tentativo === 1) {
+          svuotaTutto('Aggiornamento in corso...');
+        } else {
+          box.textContent = '';
+          statoVisivo.textContent = `Nuovo tentativo ${tentativo} di ${MAX_TENTATIVI_CICLO}...`;
+        }
 
         try {
           const treni = await scaricaTreni();
@@ -310,26 +365,31 @@
         } catch (_) {
           if (token !== richiestaId || document.visibilityState !== 'visible') return;
           box.textContent = '';
-          statoVisivo.textContent = 'Nuovo tentativo in corso...';
-          timerRiprova = setTimeout(() => {
-            if (token !== richiestaId || document.visibilityState !== 'visible') return;
-            inEsecuzione = false;
-            aggiornaInPrimoPiano();
-          }, RIPROVA_ERRORE_MS);
-          return;
-        } finally {
-          if (token === richiestaId) {
-            inEsecuzione = false;
+
+          if (tentativo < MAX_TENTATIVI_CICLO) {
+            const attesaMs = tentativo * 1500;
+            timerRiprova = setTimeout(() => {
+              if (token !== richiestaId || document.visibilityState !== 'visible') return;
+              aggiornaInPrimoPiano(tentativo + 1);
+            }, attesaMs);
+            return;
           }
+
+          statoVisivo.textContent = 'Dati non disponibili al momento.';
+          pianificaPulizia30s();
         }
+      }
+
+      function avviaCicloVisibile() {
+        richiestaId++;
+        aggiornaInPrimoPiano(1);
       }
 
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
-          aggiornaInPrimoPiano();
+          avviaCicloVisibile();
         } else {
           richiestaId++;
-          inEsecuzione = false;
           cancellaTimer();
           svuotaTutto('');
         }
@@ -337,7 +397,7 @@
 
       window.addEventListener('DOMContentLoaded', () => {
         if (document.visibilityState === 'visible') {
-          aggiornaInPrimoPiano();
+          avviaCicloVisibile();
         }
       });
     })();
