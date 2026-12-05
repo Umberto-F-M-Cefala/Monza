@@ -39,14 +39,16 @@
 
       const PLACE_ID = '1841';
       const RFI_URL = `https://iechub.rfi.it/ArriviPartenze/arrivalsdepartures/Monitor?placeId=${encodeURIComponent(PLACE_ID)}&arrivals=False`;
+
       const PROXY_BUILDERS = [
-        (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`,
-        (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}`,
-        (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`,
-        (target) => `https://cors.x2u.in/${target}`,
-        (target) => `https://thingproxy.freeboard.io/fetch/${target}`,
-        (target) => `https://yacdn.org/proxy/${target}`
+        { id: 'allorigins', build: (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}` },
+        { id: 'corsproxy', build: (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}` },
+        { id: 'codetabs', build: (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}` },
+        { id: 'cors_x2u', build: (target) => `https://cors.x2u.in/${target}` },
+        { id: 'thingproxy', build: (target) => `https://thingproxy.freeboard.io/fetch/${target}` },
+        { id: 'yacdn', build: (target) => `https://yacdn.org/proxy/${target}` }
       ];
+
       const ALLOWED_HOSTS = new Set([
         'iechub.rfi.it',
         'api.allorigins.win',
@@ -56,7 +58,9 @@
         'thingproxy.freeboard.io',
         'yacdn.org'
       ]);
-      const TIMEOUT_PROXY_MS = 7000;
+
+      const STORAGE_AFFIDABILITA_KEY = 'monza_proxy_affidabilita_v1';
+      const TIMEOUT_SINGOLA_RICHIESTA_MS = 7000;
       const MAX_HTML_BYTES = 3 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
@@ -69,10 +73,39 @@
       let timerInserimento = null;
       let timerRiprova = null;
       let richiestaId = 0;
-      let indiceProxyPreferito = null;
+      let controllerCicloAttivo = null;
 
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
+      }
+
+      function caricaPunteggiProxy() {
+        const punteggi = {};
+        try {
+          const grezzo = localStorage.getItem(STORAGE_AFFIDABILITA_KEY);
+          if (!grezzo) return punteggi;
+          const parsed = JSON.parse(grezzo);
+          if (parsed && typeof parsed === 'object') {
+            for (const item of PROXY_BUILDERS) {
+              const val = parsed[item.id];
+              if (typeof val === 'number' && Number.isFinite(val)) {
+                punteggi[item.id] = val;
+              }
+            }
+          }
+        } catch (_) {}
+        return punteggi;
+      }
+
+      function salvaEsitoProxy(proxyId, successo) {
+        if (!proxyId) return;
+        const punteggi = caricaPunteggiProxy();
+        const attuale = typeof punteggi[proxyId] === 'number' ? punteggi[proxyId] : 0;
+        const aggiornato = successo ? Math.min(attuale + 2, 20) : Math.max(attuale - 3, -20);
+        punteggi[proxyId] = aggiornato;
+        try {
+          localStorage.setItem(STORAGE_AFFIDABILITA_KEY, JSON.stringify(punteggi));
+        } catch (_) {}
       }
 
       function cancellaTimer() {
@@ -90,6 +123,15 @@
         }
       }
 
+      function interrompiRichiesteInCorso() {
+        if (controllerCicloAttivo) {
+          try {
+            controllerCicloAttivo.abort();
+          } catch (_) {}
+          controllerCicloAttivo = null;
+        }
+      }
+
       function svuotaTutto(messaggioStato = '') {
         box.textContent = '';
         statoVisivo.textContent = messaggioStato;
@@ -104,10 +146,45 @@
         }, PULIZIA_MS);
       }
 
-      function parseRitardoMinuti(ritardoRaw) {
-        if (!ritardoRaw) return 0;
-        const match = String(ritardoRaw).match(/(\d+)/);
-        return match ? Math.min(parseInt(match[1], 10), 1440) : 0;
+      function analizzaRitardo(ritardoRaw) {
+        const testo = String(ritardoRaw || '').trim();
+        if (!testo) {
+          return { minuti: 0, soppresso: false, testo: 'In orario' };
+        }
+
+        if (/soppress|cancellat/i.test(testo)) {
+          return { minuti: 0, soppresso: true, testo: 'Soppresso' };
+        }
+
+        if (/in\s*orario|regolare|puntuale/i.test(testo)) {
+          return { minuti: 0, soppresso: false, testo: 'In orario' };
+        }
+
+        const matchSegno = testo.match(/([+-])?\s*(\d+)/);
+        if (!matchSegno) {
+          return { minuti: 0, soppresso: false, testo: 'In orario' };
+        }
+
+        const segno = matchSegno[1] === '-' ? -1 : 1;
+        const valoreAssoluto = Math.min(parseInt(matchSegno[2], 10), 1440);
+        const minuti = segno * valoreAssoluto;
+
+        if (minuti === 0) {
+          return { minuti: 0, soppresso: false, testo: 'In orario' };
+        }
+        if (minuti < 0) {
+          const anticipo = Math.abs(minuti);
+          return {
+            minuti,
+            soppresso: false,
+            testo: anticipo === 1 ? 'Anticipo di 1 minuto' : `Anticipo di ${anticipo} minuti`
+          };
+        }
+        return {
+          minuti,
+          soppresso: false,
+          testo: minuti === 1 ? '1 minuto' : `${minuti} minuti`
+        };
       }
 
       function calcolaArrivoEffettivo(orarioPrevistoHHMM, ritardoMinuti, rif = new Date()) {
@@ -117,11 +194,23 @@
             timestamp: Number.MAX_SAFE_INTEGER
           };
         }
+
         const [ore, minuti] = orarioPrevistoHHMM.split(':').map(Number);
+        if (ore > 23 || minuti > 59) {
+          return {
+            oraEffettiva: 'N/D',
+            timestamp: Number.MAX_SAFE_INTEGER
+          };
+        }
+
         const prevista = new Date(rif);
         prevista.setHours(ore, minuti, 0, 0);
 
-        if (prevista.getTime() - rif.getTime() < -6 * 60 * 60 * 1000) {
+        // Sposta al giorno successivo solo se l'orario previsto è molto antecedente
+        // rispetto all'ora attuale (es. treni delle 23:xx visualizzati poco dopo mezzanotte).
+        const differenzaMs = prevista.getTime() - rif.getTime();
+        const sogliaGiornoSuccessivoMs = -18 * 60 * 60 * 1000;
+        if (differenzaMs < sogliaGiornoSuccessivoMs) {
           prevista.setDate(prevista.getDate() + 1);
         }
 
@@ -146,15 +235,19 @@
         const doc = new DOMParser().parseFromString(htmlText, 'text/html');
         doc.querySelectorAll('script, iframe, object, embed, link[rel="import"]').forEach((el) => el.remove());
 
-        const righe = Array.from(doc.querySelectorAll('#bodyTabId tr[name="treno"]')).slice(0, 100);
+        const righe = Array.from(doc.querySelectorAll('#bodyTabId tr[name="treno"]')).slice(0, 120);
+        if (!righe.length && !doc.querySelector('#bodyTabId')) {
+          throw new Error('Struttura HTML RFI non riconosciuta');
+        }
+
         const treni = [];
 
         for (const row of righe) {
           const numero = (row.querySelector('#RTreno')?.textContent || '').trim().slice(0, 12);
-          if (!/^\d+$/.test(numero)) continue;
+          if (!numero) continue;
 
           const fermateRaw = (row.querySelector('.testoinfoaggiuntive')?.textContent || '')
-            .replace('FERMA A:', '')
+            .replace(/FERMA\s*A\s*:/i, '')
             .trim();
           if (!fermateRaw) continue;
 
@@ -167,21 +260,20 @@
 
           const destinazione = (row.querySelector('#RStazione div')?.textContent || '').trim().slice(0, 60);
           const ritardoRaw = (row.querySelector('#RRitardo')?.textContent || '').trim();
-          const ritardoMinuti = parseRitardoMinuti(ritardoRaw);
-          const ritardo = ritardoMinuti > 0 ? `${ritardoMinuti} minuti` : 'Nessuno';
-          const binario = ((row.querySelector('#RBinario div')?.textContent || '').trim() || 'Non indicato').slice(0, 12);
+          const infoRitardo = analizzaRitardo(ritardoRaw);
+          const binario = ((row.querySelector('#RBinario div')?.textContent || '').trim() || 'Non indicato').slice(0, 16);
 
           const imgLampeggio = row.querySelector('#RExLampeggio img.exlampeggio, #RExLampeggio img.exLampeggio');
           const altVal = (imgLampeggio?.getAttribute('alt') || '').trim();
-          const inPartenza = imgLampeggio && /^si$/i.test(altVal) ? 'Sì' : 'No';
+          const inPartenza = !infoRitardo.soppresso && imgLampeggio && /^si$/i.test(altVal) ? 'Sì' : 'No';
 
-          const arrivo = calcolaArrivoEffettivo(orarioBase, ritardoMinuti, rif);
+          const arrivo = calcolaArrivoEffettivo(orarioBase, infoRitardo.minuti, rif);
 
           treni.push({
             treno: numero,
             destinazione,
             orario: arrivo.oraEffettiva,
-            ritardo,
+            ritardo: infoRitardo.testo,
             binario,
             inPartenza,
             _timestamp: arrivo.timestamp
@@ -238,20 +330,55 @@
         }
       }
 
-      async function fetchConTimeout(url, timeoutMs, externalSignal) {
+      async function leggiTestoConLimiteByte(response, maxBytes) {
+        if (!response.body || typeof response.body.getReader !== 'function') {
+          const testo = await response.text();
+          if (new TextEncoder().encode(testo).byteLength > maxBytes) {
+            throw new Error('Risposta troppo grande');
+          }
+          return testo;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8', { fatal: false });
+        let byteLetti = 0;
+        let risultato = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            byteLetti += value.byteLength;
+            if (byteLetti > maxBytes) {
+              try {
+                await reader.cancel('Limite dimensione superato');
+              } catch (_) {}
+              throw new Error('Risposta troppo grande durante il download');
+            }
+            risultato += decoder.decode(value, { stream: true });
+          }
+        }
+
+        risultato += decoder.decode();
+        return risultato;
+      }
+
+      async function fetchConTimeout(url, timeoutMs, cicloSignal) {
         if (!isUrlSicura(url)) {
           throw new Error('URL non autorizzato');
         }
+
         const controller = new AbortController();
-        const onAbort = () => controller.abort();
-        if (externalSignal) {
-          if (externalSignal.aborted) {
+        const onAbortCiclo = () => controller.abort();
+        if (cicloSignal) {
+          if (cicloSignal.aborted) {
             controller.abort();
           } else {
-            externalSignal.addEventListener('abort', onAbort, { once: true });
+            cicloSignal.addEventListener('abort', onAbortCiclo, { once: true });
           }
         }
-        const id = setTimeout(() => controller.abort(), timeoutMs);
+
+        const idTimeout = setTimeout(() => controller.abort(), timeoutMs);
         try {
           const res = await fetch(url, {
             method: 'GET',
@@ -263,92 +390,86 @@
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
           }
-          const testo = await res.text();
-          if (testo.length > MAX_HTML_BYTES) {
-            throw new Error('Risposta troppo grande');
-          }
-          return testo;
+          return await leggiTestoConLimiteByte(res, MAX_HTML_BYTES);
         } finally {
-          clearTimeout(id);
-          if (externalSignal) {
-            externalSignal.removeEventListener('abort', onAbort);
+          clearTimeout(idTimeout);
+          if (cicloSignal) {
+            cicloSignal.removeEventListener('abort', onAbortCiclo);
           }
         }
       }
 
-      function getCandidatiOrdinati(cacheBusterUrl) {
-        const indiciProxy = PROXY_BUILDERS.map((_, idx) => idx);
-        if (
-          typeof indiceProxyPreferito === 'number' &&
-          indiceProxyPreferito >= 0 &&
-          indiceProxyPreferito < PROXY_BUILDERS.length
-        ) {
-          indiciProxy.sort((a, b) => {
-            if (a === indiceProxyPreferito) return -1;
-            if (b === indiceProxyPreferito) return 1;
-            return a - b;
+      function getCandidatiSequenziali(cacheBusterUrl) {
+        const punteggi = caricaPunteggiProxy();
+        const proxyOrdinati = PROXY_BUILDERS
+          .map((item, idx) => ({
+            proxyId: item.id,
+            idxOriginale: idx,
+            punteggio: typeof punteggi[item.id] === 'number' ? punteggi[item.id] : 0,
+            url: item.build(cacheBusterUrl)
+          }))
+          .sort((a, b) => {
+            if (b.punteggio !== a.punteggio) return b.punteggio - a.punteggio;
+            return a.idxOriginale - b.idxOriginale;
           });
-        }
-
-        const proxyCandidati = indiciProxy.map((proxyIdx) => ({
-          proxyIdx,
-          url: PROXY_BUILDERS[proxyIdx](cacheBusterUrl)
-        }));
 
         return [
-          { proxyIdx: null, url: cacheBusterUrl },
-          ...proxyCandidati
+          { proxyId: null, url: cacheBusterUrl },
+          ...proxyOrdinati
         ];
       }
 
-      async function scaricaHtmlConFallback() {
+      async function scaricaHtmlConFallback(cicloSignal) {
         const cacheBusterUrl = `${RFI_URL}&_=${Date.now()}`;
-        const candidati = getCandidatiOrdinati(cacheBusterUrl);
-        const batchController = new AbortController();
+        const candidati = getCandidatiSequenziali(cacheBusterUrl);
+        let ultimoErrore = null;
 
-        return new Promise((resolve, reject) => {
-          let completati = 0;
-          let risolto = false;
-          let ultimoErrore = null;
-
-          for (const candidato of candidati) {
-            fetchConTimeout(candidato.url, TIMEOUT_PROXY_MS, batchController.signal)
-              .then((testo) => {
-                if (risolto) return;
-                if (testo && (testo.includes('bodyTabId') || testo.includes('monitor'))) {
-                  risolto = true;
-                  if (candidato.proxyIdx !== null) {
-                    indiceProxyPreferito = candidato.proxyIdx;
-                  }
-                  batchController.abort();
-                  resolve(testo);
-                  return;
-                }
-                throw new Error('Risposta non valida o priva della tabella RFI');
-              })
-              .catch((err) => {
-                if (risolto) return;
-                if (candidato.proxyIdx !== null && candidato.proxyIdx === indiceProxyPreferito) {
-                  indiceProxyPreferito = null;
-                }
-                ultimoErrore = err;
-                completati += 1;
-                if (completati === candidati.length) {
-                  reject(ultimoErrore || new Error('Tutti i tentativi di recupero sono falliti'));
-                }
-              });
+        for (const candidato of candidati) {
+          if (cicloSignal.aborted) {
+            throw new DOMException('Richiesta annullata', 'AbortError');
           }
-        });
+
+          try {
+            const testo = await fetchConTimeout(candidato.url, TIMEOUT_SINGOLA_RICHIESTA_MS, cicloSignal);
+            const valido = Boolean(testo && (testo.includes('bodyTabId') || testo.includes('monitor')));
+            if (valido) {
+              if (candidato.proxyId) {
+                salvaEsitoProxy(candidato.proxyId, true);
+              }
+              return testo;
+            }
+            if (candidato.proxyId) {
+              salvaEsitoProxy(candidato.proxyId, false);
+            }
+            throw new Error('Risposta priva della tabella RFI');
+          } catch (err) {
+            if (cicloSignal.aborted || err?.name === 'AbortError') {
+              throw err;
+            }
+            if (candidato.proxyId) {
+              salvaEsitoProxy(candidato.proxyId, false);
+            }
+            ultimoErrore = err;
+          }
+        }
+
+        throw ultimoErrore || new Error('Tutti i tentativi di recupero sono falliti');
       }
 
-      async function scaricaTreni() {
-        const htmlText = await scaricaHtmlConFallback();
+      async function scaricaTreni(cicloSignal) {
+        const htmlText = await scaricaHtmlConFallback(cicloSignal);
         return elaboraHtmlRfi(htmlText, new Date());
       }
 
       async function aggiornaInPrimoPiano(tentativo = 1) {
         const token = richiestaId;
         cancellaTimer();
+        interrompiRichiesteInCorso();
+
+        if (document.visibilityState !== 'visible') return;
+
+        const controller = new AbortController();
+        controllerCicloAttivo = controller;
 
         if (tentativo === 1) {
           svuotaTutto('Aggiornamento in corso...');
@@ -358,7 +479,7 @@
         }
 
         try {
-          const treni = await scaricaTreni();
+          const treni = await scaricaTreni(controller.signal);
           if (token !== richiestaId || document.visibilityState !== 'visible') return;
 
           timerInserimento = setTimeout(() => {
@@ -368,10 +489,12 @@
             statoVisivo.textContent = `Aggiornato alle ${new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
             pianificaPulizia30s();
           }, INSERIMENTO_MS);
-        } catch (_) {
-          if (token !== richiestaId || document.visibilityState !== 'visible') return;
-          box.textContent = '';
+        } catch (err) {
+          if (token !== richiestaId || document.visibilityState !== 'visible' || err?.name === 'AbortError') {
+            return;
+          }
 
+          box.textContent = '';
           if (tentativo < MAX_TENTATIVI_CICLO) {
             const attesaMs = tentativo * 1500;
             timerRiprova = setTimeout(() => {
@@ -397,6 +520,7 @@
         } else {
           richiestaId++;
           cancellaTimer();
+          interrompiRichiesteInCorso();
           svuotaTutto('');
         }
       });
