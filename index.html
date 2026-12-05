@@ -3,32 +3,26 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://iechub.rfi.it https://api.allorigins.win https://corsproxy.io https://api.codetabs.com; manifest-src 'self'; base-uri 'none'; form-action 'none';">
   <title>Monza</title>
   <link rel="manifest" href="./manifest.json">
-  <meta name="theme-color" content="#0f172a">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f172a'/%3E%3Crect x='18' y='12' width='28' height='34' rx='6' fill='%2338bdf8'/%3E%3Ccircle cx='25' cy='40' r='3' fill='%230f172a'/%3E%3Ccircle cx='39' cy='40' r='3' fill='%230f172a'/%3E%3C/svg%3E">
+  <meta name="theme-color" content="#ffffff">
   <style>
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      background: #0f172a;
-      color: #f8fafc;
+      background: #ffffff;
+      color: #000000;
       margin: 0;
       padding: 16px;
       line-height: 1.5;
     }
-    button {
-      padding: 10px 16px;
-      font-size: 1rem;
-      margin-bottom: 10px;
-      cursor: pointer;
-    }
     #stato-visivo {
-      color: #94a3b8;
+      color: #000000;
       font-size: 0.9rem;
       margin-bottom: 12px;
     }
     .treno-blocco {
-      border-bottom: 1px solid #334155;
+      border-bottom: 1px solid #000000;
       padding: 12px 0;
     }
     .riga {
@@ -37,12 +31,13 @@
   </style>
 </head>
 <body>
-  <button type="button" id="btn-aggiorna">Aggiorna</button>
-  <div id="stato-visivo">Pronto.</div>
+  <div id="stato-visivo"></div>
   <main id="contenuto" aria-live="polite"></main>
 
   <script>
     (() => {
+      'use strict';
+
       const PLACE_ID = '1841';
       const RFI_URL = `https://iechub.rfi.it/ArriviPartenze/arrivalsdepartures/Monitor?placeId=${encodeURIComponent(PLACE_ID)}&arrivals=False`;
       const PROXY_BUILDERS = [
@@ -50,6 +45,14 @@
         (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}`,
         (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`
       ];
+      const ALLOWED_HOSTS = new Set([
+        'iechub.rfi.it',
+        'api.allorigins.win',
+        'corsproxy.io',
+        'api.codetabs.com'
+      ]);
+      const TIMEOUT_PROXY_MS = 4500;
+      const MAX_HTML_BYTES = 2 * 1024 * 1024;
       const PULIZIA_MS = 30000;
       const INSERIMENTO_MS = 1000;
 
@@ -61,7 +64,7 @@
       let richiestaId = 0;
 
       if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
       }
 
       function cancellaTimer() {
@@ -75,11 +78,9 @@
         }
       }
 
-      function svuotaAreaLive(messaggioNeutro) {
+      function svuotaTutto(messaggioStato = '') {
         box.textContent = '';
-        if (messaggioNeutro) {
-          statoVisivo.textContent = messaggioNeutro;
-        }
+        statoVisivo.textContent = messaggioStato;
       }
 
       function pianificaPulizia30s() {
@@ -87,14 +88,14 @@
           clearTimeout(timerPulizia);
         }
         timerPulizia = setTimeout(() => {
-          svuotaAreaLive('Dati ripuliti dopo 30 secondi.');
+          svuotaTutto('Dati ripuliti dopo 30 secondi.');
         }, PULIZIA_MS);
       }
 
       function parseRitardoMinuti(ritardoRaw) {
         if (!ritardoRaw) return 0;
         const match = String(ritardoRaw).match(/(\d+)/);
-        return match ? parseInt(match[1], 10) : 0;
+        return match ? Math.min(parseInt(match[1], 10), 1440) : 0;
       }
 
       function calcolaArrivoEffettivo(orarioPrevistoHHMM, ritardoMinuti, rif = new Date()) {
@@ -126,13 +127,19 @@
       }
 
       function elaboraHtmlRfi(htmlText, rif = new Date()) {
+        if (typeof htmlText !== 'string' || htmlText.length === 0 || htmlText.length > MAX_HTML_BYTES) {
+          throw new Error('Contenuto HTML non valido o troppo grande');
+        }
+
         const doc = new DOMParser().parseFromString(htmlText, 'text/html');
-        const righe = Array.from(doc.querySelectorAll('#bodyTabId tr[name="treno"]'));
+        doc.querySelectorAll('script, iframe, object, embed, link[rel="import"]').forEach((el) => el.remove());
+
+        const righe = Array.from(doc.querySelectorAll('#bodyTabId tr[name="treno"]')).slice(0, 100);
         const treni = [];
 
         for (const row of righe) {
-          const numero = (row.querySelector('#RTreno')?.textContent || '').trim();
-          if (!numero) continue;
+          const numero = (row.querySelector('#RTreno')?.textContent || '').trim().slice(0, 12);
+          if (!/^\d+$/.test(numero)) continue;
 
           const fermateRaw = (row.querySelector('.testoinfoaggiuntive')?.textContent || '')
             .replace('FERMA A:', '')
@@ -146,15 +153,15 @@
           const orarioRfi = (row.querySelector('#ROrario')?.textContent || '').trim();
           const orarioBase = matchOra ? matchOra[1] : orarioRfi;
 
-          const destinazione = (row.querySelector('#RStazione div')?.textContent || '').trim();
+          const destinazione = (row.querySelector('#RStazione div')?.textContent || '').trim().slice(0, 60);
           const ritardoRaw = (row.querySelector('#RRitardo')?.textContent || '').trim();
           const ritardoMinuti = parseRitardoMinuti(ritardoRaw);
           const ritardo = ritardoMinuti > 0 ? `${ritardoMinuti} minuti` : 'Nessuno';
-          const binario = (row.querySelector('#RBinario div')?.textContent || '').trim() || 'Non indicato';
+          const binario = ((row.querySelector('#RBinario div')?.textContent || '').trim() || 'Non indicato').slice(0, 12);
 
           const imgLampeggio = row.querySelector('#RExLampeggio img.exlampeggio, #RExLampeggio img.exLampeggio');
           const altVal = (imgLampeggio?.getAttribute('alt') || '').trim();
-          const inArrivo = imgLampeggio && /^si$/i.test(altVal) ? 'Sì' : 'No';
+          const inPartenza = imgLampeggio && /^si$/i.test(altVal) ? 'Sì' : 'No';
 
           const arrivo = calcolaArrivoEffettivo(orarioBase, ritardoMinuti, rif);
 
@@ -164,7 +171,7 @@
             orario: arrivo.oraEffettiva,
             ritardo,
             binario,
-            inArrivo,
+            inPartenza,
             _timestamp: arrivo.timestamp
           });
         }
@@ -194,7 +201,7 @@
             ['Orario', t.orario],
             ['Ritardo', t.ritardo],
             ['Binario', t.binario],
-            ['In arrivo', t.inArrivo]
+            ['In partenza', t.inPartenza]
           ];
 
           for (const [etichetta, valore] of campi) {
@@ -210,6 +217,42 @@
         return frammento;
       }
 
+      function isUrlSicura(urlStr) {
+        try {
+          const parsed = new URL(urlStr);
+          return parsed.protocol === 'https:' && ALLOWED_HOSTS.has(parsed.hostname);
+        } catch (_) {
+          return false;
+        }
+      }
+
+      async function fetchConTimeout(url, timeoutMs) {
+        if (!isUrlSicura(url)) {
+          throw new Error('URL non autorizzato');
+        }
+        const controller = new AbortController();
+        const id = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(url, {
+            method: 'GET',
+            cache: 'no-store',
+            credentials: 'omit',
+            referrerPolicy: 'no-referrer',
+            signal: controller.signal
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const testo = await res.text();
+          if (testo.length > MAX_HTML_BYTES) {
+            throw new Error('Risposta troppo grande');
+          }
+          return testo;
+        } finally {
+          clearTimeout(id);
+        }
+      }
+
       async function scaricaHtmlConFallback() {
         const cacheBusterUrl = `${RFI_URL}&_=${Date.now()}`;
         const urlsDaProvare = [
@@ -221,11 +264,7 @@
 
         for (const url of urlsDaProvare) {
           try {
-            const res = await fetch(url, { cache: 'no-store' });
-            if (!res.ok) {
-              throw new Error(`HTTP ${res.status}`);
-            }
-            const testo = await res.text();
+            const testo = await fetchConTimeout(url, TIMEOUT_PROXY_MS);
             if (testo && (testo.includes('bodyTabId') || testo.includes('monitor'))) {
               return testo;
             }
@@ -247,23 +286,23 @@
         const token = ++richiestaId;
         cancellaTimer();
 
-        svuotaAreaLive('Aggiornamento in corso...');
+        svuotaTutto('Aggiornamento in corso...');
 
         try {
           const treni = await scaricaTreni();
-          if (token !== richiestaId) return;
+          if (token !== richiestaId || document.visibilityState !== 'visible') return;
 
           timerInserimento = setTimeout(() => {
-            if (token !== richiestaId) return;
+            if (token !== richiestaId || document.visibilityState !== 'visible') return;
             box.textContent = '';
             box.appendChild(costruisciNodiTesto(treni));
             statoVisivo.textContent = `Aggiornato alle ${new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
             pianificaPulizia30s();
           }, INSERIMENTO_MS);
         } catch (_) {
-          if (token !== richiestaId) return;
+          if (token !== richiestaId || document.visibilityState !== 'visible') return;
           timerInserimento = setTimeout(() => {
-            if (token !== richiestaId) return;
+            if (token !== richiestaId || document.visibilityState !== 'visible') return;
             box.textContent = '';
             const p = document.createElement('p');
             p.className = 'riga';
@@ -279,11 +318,11 @@
         if (document.visibilityState === 'visible') {
           aggiornaInPrimoPiano();
         } else {
+          richiestaId++;
           cancellaTimer();
+          svuotaTutto('');
         }
       });
-
-      document.getElementById('btn-aggiorna').addEventListener('click', aggiornaInPrimoPiano);
 
       window.addEventListener('DOMContentLoaded', () => {
         if (document.visibilityState === 'visible') {
