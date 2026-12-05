@@ -21,9 +21,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
     rispondiErroreJson(405, 'Metodo non consentito');
 }
 
-// Host consentiti aggiuntivi oltre all'host corrente del server (es. 'tuodominio.it', 'utente.github.io')
 $hostConsentitiExtra = [];
-
 $hostCorrente = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
 $hostCorrenteSenzaPorta = preg_replace('/:\d+$/', '', $hostCorrente) ?? '';
 
@@ -79,24 +77,32 @@ $contentTypeRicevuto = '';
 $byteSuperati = false;
 $buffer = '';
 
+$cookieFile = tempnam(sys_get_temp_dir(), 'rfi_cookie_');
+
 $ch = curl_init($url);
 if ($ch === false) {
+    if ($cookieFile && file_exists($cookieFile)) {
+        @unlink($cookieFile);
+    }
     rispondiErroreJson(500, 'Impossibile inizializzare cURL');
 }
 
-curl_setopt_array($ch, [
+$curlOpts = [
     CURLOPT_RETURNTRANSFER => false,
     CURLOPT_FOLLOWLOCATION => true,
-    CURLOPT_MAXREDIRS => 3,
+    CURLOPT_MAXREDIRS => 5,
     CURLOPT_CONNECTTIMEOUT => 8,
     CURLOPT_TIMEOUT => 15,
     CURLOPT_SSL_VERIFYPEER => true,
     CURLOPT_SSL_VERIFYHOST => 2,
+    CURLOPT_ENCODING => '',
+    CURLOPT_REFERER => 'https://iechub.rfi.it/ArriviPartenze/arrivalsdepartures/Monitor',
     CURLOPT_HTTPHEADER => [
-        'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language: it-IT,it;q=0.9',
+        'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language: it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Upgrade-Insecure-Requests: 1',
     ],
-    CURLOPT_USERAGENT => 'Mozilla/5.0',
+    CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     CURLOPT_HEADERFUNCTION => static function ($curlHandle, string $headerLine) use (&$contentTypeRicevuto): int {
         $len = strlen($headerLine);
         if (stripos($headerLine, 'Content-Type:') === 0) {
@@ -109,18 +115,30 @@ curl_setopt_array($ch, [
         $chunkLen = strlen($chunk);
         if (strlen($buffer) + $chunkLen > $maxBytes) {
             $byteSuperati = true;
-            return 0; // Interrompe immediatamente il download
+            return 0;
         }
         $buffer .= $chunk;
         return $chunkLen;
     },
-]);
+];
+
+if ($cookieFile) {
+    $curlOpts[CURLOPT_COOKIEJAR] = $cookieFile;
+    $curlOpts[CURLOPT_COOKIEFILE] = $cookieFile;
+}
+
+curl_setopt_array($ch, $curlOpts);
 
 $eseguito = curl_exec($ch);
 $curlErrno = curl_errno($ch);
 $curlError = curl_error($ch);
 $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+$effectiveUrl = (string) curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
 curl_close($ch);
+
+if ($cookieFile && file_exists($cookieFile)) {
+    @unlink($cookieFile);
+}
 
 if ($byteSuperati) {
     rispondiErroreJson(502, 'Risposta RFI troppo grande (superato limite di 3 MB)');
@@ -137,6 +155,7 @@ if ($eseguito === false || $curlErrno !== 0) {
 if ($status !== 200) {
     rispondiErroreJson(502, 'Servizio RFI temporaneamente non disponibile', [
         'http_status' => $status,
+        'effective_url' => $effectiveUrl,
     ]);
 }
 
@@ -150,12 +169,11 @@ if (
     ]);
 }
 
-if (
-    $buffer === '' ||
-    (stripos($buffer, '<html') === false && stripos($buffer, 'bodyTabId') === false && stripos($buffer, 'monitor') === false)
-) {
-    rispondiErroreJson(502, 'Contenuto HTML RFI non valido o incompleto');
+if ($buffer === '') {
+    rispondiErroreJson(502, 'Contenuto HTML RFI vuoto');
 }
 
 header('Content-Type: text/html; charset=UTF-8');
+header('X-RFI-Bytes: ' . strlen($buffer));
+header('X-RFI-Has-BodyTab: ' . (stripos($buffer, 'bodyTabId') !== false ? '1' : '0'));
 echo $buffer;
